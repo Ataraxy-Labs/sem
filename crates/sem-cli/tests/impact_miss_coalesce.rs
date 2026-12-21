@@ -100,11 +100,12 @@ struct Observed {
 
 impl Observed {
     fn spawn(mut command: Command, marker: &'static str) -> Self {
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        command.stdout(Stdio::piped());
+        Self::spawn_with_configured_stdout(command, marker)
+    }
+
+    fn spawn_with_configured_stdout(mut command: Command, marker: &'static str) -> Self {
+        let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (tx, ready) = mpsc::channel();
         let stderr = thread::spawn(move || {
@@ -143,6 +144,10 @@ impl Observed {
             .unwrap()
             .read_to_end(&mut stdout)
             .unwrap();
+        self.output_with_stdout(stdout)
+    }
+
+    fn output_with_stdout(mut self, stdout: Vec<u8>) -> Output {
         let status = self.child.wait().unwrap();
         let stderr = self.stderr.take().unwrap().join().unwrap();
         Output {
@@ -330,4 +335,55 @@ fn changed_worktree_revalidates_before_waiters_return() {
         assert!(phase(&result, "impact_miss_lock_waiting").is_some());
         assert_eq!(json(&result.stdout), expected);
     }
+}
+
+#[test]
+fn graph_publication_releases_lock_while_builder_stdout_is_blocked() {
+    use std::io::{ErrorKind, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let f = Fixture::new();
+    let holder = f.lock();
+    // Fill the socket before giving it to the child. Not reading the other
+    // end means the builder cannot return merely by serializing a small JSON.
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    writer.set_nonblocking(true).unwrap();
+    let mut filled = 0;
+    loop {
+        match writer.write(&[b'x'; 4096]) {
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(err) => panic!("prefill: {err}"),
+        }
+    }
+    assert!(filled > 0);
+    writer.set_nonblocking(false).unwrap();
+    let mut command = f.command();
+    command.stdout(Stdio::from(OwnedFd::from(writer)));
+    let mut builder =
+        Observed::spawn_with_configured_stdout(command, r#"{"event":"impact_miss_lock_released"}"#);
+    drop(holder);
+    builder.reached_marker();
+    assert!(builder.child.try_wait().unwrap().is_none());
+
+    let reader_result = f.command().output().unwrap();
+    assert!(phase(&reader_result, "index_impact_all").is_some());
+    assert!(phase(&reader_result, "full_graph_build").is_none());
+    // Do not accept a coincidental warm index hit as proof the lock was
+    // released: acquire the same underlying lock while stdout is blocked.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&f.lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    assert!(builder.child.try_wait().unwrap().is_none());
+    drop(lock);
+
+    let mut all = Vec::new();
+    BufReader::new(reader).read_to_end(&mut all).unwrap();
+    let output = builder.output_with_stdout(all.split_off(filled));
+    assert!(phase(&output, "full_graph_build").is_some());
+    assert_eq!(output.stdout, reader_result.stdout);
 }

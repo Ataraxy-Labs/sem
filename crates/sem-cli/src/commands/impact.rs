@@ -197,6 +197,18 @@ fn lock_impact_miss(root: &Path, timings: &mut Timings) -> Option<std::fs::File>
     }
 }
 
+fn release_impact_miss(lock: Option<std::fs::File>, timings: &Timings) {
+    if let Some(lock) = lock {
+        drop(lock);
+        if timings.is_enabled() {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(
+                b"{\"event\":\"impact_miss_lock_released\"}\n",
+            );
+        }
+    }
+}
+
 pub fn impact_command(opts: ImpactOptions) {
     // Built before the fast paths, not after, so an index-served answer is
     // observable under `SEM_TIMINGS` as its own phase rather than as an empty
@@ -229,7 +241,7 @@ pub fn impact_command(opts: ImpactOptions) {
     // need `impact_entities`' multi-hop BFS rather than one CSR row. See
     // `try_index_impact_transitive` for the ordering-parity argument and
     // derivation.
-    if try_index_impact_transitive(&opts, &mut timings) {
+    if try_index_impact_transitive(&opts, &mut timings, |_| {}) {
         return;
     }
 
@@ -261,17 +273,19 @@ pub fn impact_command(opts: ImpactOptions) {
     // Keep cloud and other modes unchanged; this trial coordinates only the
     // default local, cache-enabled transitive query used by Forge.
     #[cfg(unix)]
-    let _miss_lock = if !opts.no_cache
+    let miss_lock = if !opts.no_cache
         && matches!(opts.mode, ImpactMode::All)
         && matches!(source_scope, CacheSourceScope::Default)
         && std::env::var_os("SEM_NO_INDEX").is_none()
         && std::env::var_os("SEM_IMPACT_COALESCE").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
-        let lock = lock_impact_miss(root, &mut timings);
+        let mut lock = lock_impact_miss(root, &mut timings);
         if lock.is_some() {
             // Revalidate through sem's own fast path; existence alone is
             // not a hit. Hold the lock through cache publication on a miss.
-            if try_index_impact_transitive(&opts, &mut timings) {
+            if try_index_impact_transitive(&opts, &mut timings, |timings| {
+                release_impact_miss(lock.take(), timings);
+            }) {
                 return;
             }
         }
@@ -279,6 +293,9 @@ pub fn impact_command(opts: ImpactOptions) {
     } else {
         None
     };
+
+    #[cfg(not(unix))]
+    let miss_lock = None;
 
     let file_paths = super::graph::find_supported_files_with_options(
         root,
@@ -400,6 +417,9 @@ pub fn impact_command(opts: ImpactOptions) {
                         }
                     },
                 );
+                // Graph construction and cache publication have completed.
+                // Entity traversal and stdout must not keep other readers waiting.
+                release_impact_miss(miss_lock, &timings);
                 match graph_data {
                     super::graph::GraphWithTestData::Full(graph, all_entities) => {
                         let entity = find_entity(
@@ -469,6 +489,7 @@ pub fn impact_command(opts: ImpactOptions) {
                     },
                     |(g, _)| g.entities.len(),
                 );
+                release_impact_miss(miss_lock, &timings);
                 let entity = find_entity(
                     &graph,
                     opts.entity_name.as_deref(),
@@ -824,7 +845,11 @@ fn try_index_impact_dependents(opts: &ImpactOptions, timings: &mut Timings) -> b
 /// `try_cached_impact_query` already performs, which is what routes such a
 /// query to the legacy path's lexical (`word_hit`) fallback. `All` has no
 /// such rule and prints an empty test list, again matching the SQL path.
-fn try_index_impact_transitive(opts: &ImpactOptions, timings: &mut Timings) -> bool {
+fn try_index_impact_transitive(
+    opts: &ImpactOptions,
+    timings: &mut Timings,
+    after_fresh_all: impl FnOnce(&Timings),
+) -> bool {
     if opts.no_cache || !matches!(opts.mode, ImpactMode::All | ImpactMode::Tests) {
         return false;
     }
@@ -870,6 +895,12 @@ fn try_index_impact_transitive(opts: &ImpactOptions, timings: &mut Timings) -> b
 
     if !super::query::corpus_is_fresh(&idx, &root, &opts.cwd) {
         return false;
+    }
+
+    // An All answer can now use its own validated index snapshot. Release
+    // a contended miss lock before computing the traversal or writing output.
+    if matches!(opts.mode, ImpactMode::All) {
+        after_fresh_all(timings);
     }
 
     let entity = idx.entity(at).to_entity_info();
