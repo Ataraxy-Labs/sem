@@ -55,6 +55,7 @@ impl Fixture {
             .env("SEM_CACHE_DIR", self.cache.path())
             .env("SEM_TIMINGS", "json")
             .env("SEM_IMPACT_COALESCE", "1")
+            .env("SEM_IMPACT_BUDGET_MS", "12000")
             .env("SEM_NO_TELEMETRY", "1")
             .env("SEM_CLOUD", "0")
             .env_remove("SEM_NO_INDEX")
@@ -167,7 +168,6 @@ impl Drop for Observed {
 
 fn phase(output: &Output, name: &str) -> Option<f64> {
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{err}");
     err.lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|record| record["phases"].as_array().cloned())
@@ -203,6 +203,7 @@ fn confirmed_waiters_reuse_the_cold_build_and_warm_queries_bypass_lock() {
         3
     );
     for r in &results {
+        assert!(r.status.success());
         assert!(phase(r, "impact_miss_lock_waiting").is_some());
         assert!(phase(r, "impact_miss_lock").is_some());
         assert_eq!(r.stdout, results[0].stdout);
@@ -210,6 +211,7 @@ fn confirmed_waiters_reuse_the_cold_build_and_warm_queries_bypass_lock() {
 
     let holder = f.lock();
     let warm = f.command().output().unwrap();
+    assert!(warm.status.success());
     assert!(phase(&warm, "index_impact_all").is_some());
     assert!(phase(&warm, "impact_miss_lock").is_none());
     assert!(phase(&warm, "impact_miss_lock_waiting").is_none());
@@ -222,19 +224,67 @@ fn confirmed_waiters_reuse_the_cold_build_and_warm_queries_bypass_lock() {
 }
 
 #[test]
-fn held_lock_times_out_and_answers_via_original_path() {
+fn held_lock_times_out_without_building_or_returning_success() {
     let f = Fixture::new();
     let holder = f.lock();
-    let q = f.query();
+    let mut cmd = f.command();
+    cmd.env("SEM_IMPACT_BUDGET_MS", "800");
+    let q = Observed::spawn(cmd, WAITING);
     q.reached_marker();
     let result = q.output();
-    // Still held: a success cannot have come from acquiring this lock.
+    // The holder remains alive and locked until after the waiter exits.
     drop(holder);
-    let waited = phase(&result, "impact_miss_lock_timeout").unwrap();
-    assert!(waited >= 4900.0, "reported wait {waited} ms");
+    assert_eq!(result.status.code(), Some(124));
+    assert!(result.stdout.is_empty());
+    assert!(phase(&result, "impact_miss_lock_timeout").is_some());
     assert!(phase(&result, "impact_miss_lock").is_none());
-    assert!(phase(&result, "full_graph_build").is_some());
-    assert_eq!(result.stdout, f.uncached().stdout);
+    assert!(phase(&result, "full_graph_build").is_none());
+}
+
+#[test]
+fn lock_io_failure_does_not_fall_back_to_an_unlocked_build() {
+    let f = Fixture::new();
+    // The directory at the lock pathname makes opening it as a file fail.
+    fs::create_dir(&f.lock_path).unwrap();
+    let result = f.command().output().unwrap();
+    assert_eq!(result.status.code(), Some(74));
+    assert!(result.stdout.is_empty());
+    assert!(phase(&result, "impact_miss_lock_unavailable").is_some());
+    assert!(phase(&result, "full_graph_build").is_none());
+
+    let original = f
+        .command()
+        .env("SEM_IMPACT_COALESCE", "0")
+        .output()
+        .unwrap();
+    assert!(original.status.success());
+    assert!(phase(&original, "full_graph_build").is_some());
+}
+
+#[test]
+fn missing_budget_is_an_error_on_opted_in_cold_miss_only() {
+    let f = Fixture::new();
+    let missing = f
+        .command()
+        .env_remove("SEM_IMPACT_BUDGET_MS")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(64));
+    assert!(missing.stdout.is_empty());
+    assert!(phase(&missing, "impact_miss_invalid_budget").is_some());
+    assert!(phase(&missing, "full_graph_build").is_none());
+    let build = f.command().output().unwrap();
+    assert!(build.status.success());
+    let holder = f.lock();
+    let warm = f
+        .command()
+        .env_remove("SEM_IMPACT_BUDGET_MS")
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+    assert_eq!(warm.stdout, build.stdout);
+    assert!(phase(&warm, "index_impact_all").is_some());
+    drop(holder);
 }
 
 #[test]
@@ -257,14 +307,33 @@ fn waiter_acquires_lock_when_holder_process_dies() {
     ]);
     let mut holder = Observed::spawn(command, "holder locked");
     holder.reached_marker();
-    let q = f.query();
-    q.reached_marker();
+    let queries = [f.query(), f.query()];
+    for q in &queries {
+        q.reached_marker();
+    }
     holder.kill();
-    let result = q.output();
-    assert!(phase(&result, "impact_miss_lock").is_some());
-    assert!(phase(&result, "impact_miss_lock_timeout").is_none());
-    assert!(phase(&result, "full_graph_build").is_some());
-    assert_eq!(result.stdout, f.uncached().stdout);
+    let results = queries.map(Observed::output);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| phase(r, "full_graph_build").is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| phase(r, "index_impact_all").is_some())
+            .count(),
+        1
+    );
+    let reference = f.uncached();
+    for result in results {
+        assert!(result.status.success());
+        assert!(phase(&result, "impact_miss_lock").is_some());
+        assert!(phase(&result, "impact_miss_lock_timeout").is_none());
+        assert_eq!(result.stdout, reference.stdout);
+    }
 }
 
 #[test]
