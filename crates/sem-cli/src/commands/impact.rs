@@ -138,27 +138,61 @@ fn build_with_spinner<T>(
 /// Experimental single-builder lane for the default local transitive impact path.
 /// Existing validated index hits have already returned before this is called.
 #[cfg(unix)]
-fn lock_impact_miss(root: &Path) -> Option<std::fs::File> {
+fn lock_impact_miss(root: &Path, timings: &mut Timings) -> Option<std::fs::File> {
     use std::fs::{self, OpenOptions, TryLockError};
     use std::time::{Duration, Instant};
 
-    let dir = sem_core::persist::disk_cache::cache_dir_for_repo(root)?;
-    fs::create_dir_all(&dir).ok()?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("impact-miss.lock"))
-        .ok()?;
+    let open_lock = || {
+        let dir = sem_core::persist::disk_cache::cache_dir_for_repo(root)?;
+        fs::create_dir_all(&dir).ok()?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("impact-miss.lock"))
+            .ok()
+    };
+    let Some(lock) = open_lock() else {
+        timings.mark("impact_miss_lock_unavailable");
+        return None;
+    };
     let start = Instant::now();
+    let budget = Duration::from_secs(5);
+    let mut contended = false;
     loop {
+        // Check the budget before retrying; scheduler delays must not turn
+        // a lock acquired after the deadline into a successful wait.
+        if contended && start.elapsed() >= budget {
+            timings.mark("impact_miss_lock_timeout");
+            return None;
+        }
         match lock.try_lock() {
-            Ok(()) => return Some(lock),
-            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
-                std::thread::sleep(Duration::from_millis(10));
+            Ok(()) => {
+                timings.mark("impact_miss_lock");
+                return Some(lock);
             }
-            Err(_) => return None,
+            Err(TryLockError::WouldBlock) => {
+                if !contended {
+                    contended = true;
+                    if timings.is_enabled() {
+                        // Stream this once (rather than waiting for finish)
+                        // so contention can be observed while it is happening.
+                        use std::io::Write;
+                        let _ = std::io::stderr().write_all(
+                            b"{\"event\":\"impact_miss_lock_waiting\"}\n",
+                        );
+                    }
+                    timings.mark("impact_miss_lock_waiting");
+                }
+                std::thread::sleep(
+                    Duration::from_millis(10).min(budget.saturating_sub(start.elapsed())),
+                );
+            }
+            Err(_) => {
+                timings.mark("impact_miss_lock_unavailable");
+                return None;
+            }
         }
     }
 }
@@ -233,9 +267,8 @@ pub fn impact_command(opts: ImpactOptions) {
         && std::env::var_os("SEM_NO_INDEX").is_none()
         && std::env::var_os("SEM_IMPACT_COALESCE").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
-        let lock = lock_impact_miss(root);
+        let lock = lock_impact_miss(root, &mut timings);
         if lock.is_some() {
-            timings.mark("impact_miss_lock");
             // Revalidate through sem's own fast path; existence alone is
             // not a hit. Hold the lock through cache publication on a miss.
             if try_index_impact_transitive(&opts, &mut timings) {
