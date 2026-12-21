@@ -135,6 +135,34 @@ fn build_with_spinner<T>(
     result
 }
 
+/// Experimental single-builder lane for the default local transitive impact path.
+/// Existing validated index hits have already returned before this is called.
+#[cfg(unix)]
+fn lock_impact_miss(root: &Path) -> Option<std::fs::File> {
+    use std::fs::{self, OpenOptions, TryLockError};
+    use std::time::{Duration, Instant};
+
+    let dir = sem_core::persist::disk_cache::cache_dir_for_repo(root)?;
+    fs::create_dir_all(&dir).ok()?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("impact-miss.lock"))
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Some(lock),
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 pub fn impact_command(opts: ImpactOptions) {
     // Built before the fast paths, not after, so an index-served answer is
     // observable under `SEM_TIMINGS` as its own phase rather than as an empty
@@ -195,6 +223,29 @@ pub fn impact_command(opts: ImpactOptions) {
     if super::cloud::try_cloud_impact(&opts).is_some() {
         return;
     }
+
+    // Keep cloud and other modes unchanged; this trial coordinates only the
+    // default local, cache-enabled transitive query used by Forge.
+    #[cfg(unix)]
+    let _miss_lock = if !opts.no_cache
+        && matches!(opts.mode, ImpactMode::All)
+        && matches!(source_scope, CacheSourceScope::Default)
+        && std::env::var_os("SEM_NO_INDEX").is_none()
+        && std::env::var_os("SEM_IMPACT_COALESCE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let lock = lock_impact_miss(root);
+        if lock.is_some() {
+            timings.mark("impact_miss_lock");
+            // Revalidate through sem's own fast path; existence alone is
+            // not a hit. Hold the lock through cache publication on a miss.
+            if try_index_impact_transitive(&opts, &mut timings) {
+                return;
+            }
+        }
+        lock
+    } else {
+        None
+    };
 
     let file_paths = super::graph::find_supported_files_with_options(
         root,
