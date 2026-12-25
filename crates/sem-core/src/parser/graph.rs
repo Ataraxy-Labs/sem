@@ -228,6 +228,7 @@ use crate::parser::mem_profile;
 use crate::parser::registry::{resolve_go_method_parent_ids, GoParentsResolved, ParserRegistry};
 use crate::parser::resolve_profile;
 use crate::parser::scope_resolve;
+use crate::parser::svelte_components;
 
 #[cfg(not(test))]
 pub(crate) const PARSED_FILE_REUSE_LIMIT: usize = 20_000;
@@ -2795,6 +2796,9 @@ impl EntityGraph {
                 let mut table: SymbolTable =
                     HashMap::with_capacity_and_hasher(all_entities.len(), Default::default());
                 for (entity, interned_id) in all_entities.iter().zip(&interned_ids) {
+                    if !svelte_components::is_bare_name(&entity.entity_type) {
+                        continue;
+                    }
                     // No eager `entry(key.clone)`: `entry`
                     // demands an owned key up front, so the old spelling allocated
                     // `name`/`file_path` Strings that were immediately dropped on
@@ -3391,6 +3395,7 @@ impl EntityGraph {
         // Merge scope edges with bag-of-words edges, deduplicating
         let mut combined: Vec<ResolvedEdge> = scope_edges;
         combined.extend(export_edges);
+        combined.extend(build_svelte_component_edges(&all_entities));
         combined.extend(resolved_refs);
         calls::apply_call_edges(&entity_map, call_edges, &mut combined);
         let __dedupe_t0 = std::time::Instant::now();
@@ -3531,10 +3536,12 @@ impl EntityGraph {
 
         for entity in &all_entities {
             let interned_id = EntityId::from(entity.id.as_str());
-            symbol_table
-                .entry(entity.name.clone())
-                .or_default()
-                .push(interned_id.clone());
+            if svelte_components::is_bare_name(&entity.entity_type) {
+                symbol_table
+                    .entry(entity.name.clone())
+                    .or_default()
+                    .push(interned_id.clone());
+            }
 
             entity_map.insert(
                 interned_id.clone(),
@@ -3782,12 +3789,16 @@ impl EntityGraph {
             .into_iter()
             .filter(|(from_entity, _, _)| needs_resolution.contains(from_entity.as_str()))
             .collect::<Vec<_>>();
+        let svelte_edges = build_svelte_component_edges(&all_entities)
+            .into_iter()
+            .filter(|(from_entity, _, _)| needs_resolution.contains(from_entity.as_str()));
 
         let mut combined: Vec<ResolvedEdge> = scope_edges
             .into_iter()
             .filter(|(from_entity, _, _)| needs_resolution.contains(from_entity.as_str()))
             .collect();
         combined.extend(export_edges);
+        combined.extend(svelte_edges);
         combined.extend(resolved_refs);
         calls::apply_call_edges(&entity_map, call_edges, &mut combined);
         let mut all_resolved = dedupe_resolved_edges(combined);
@@ -3960,10 +3971,12 @@ impl EntityGraph {
 
         for entity in &all_entities {
             let interned_id = EntityId::from(entity.id.as_str());
-            symbol_table
-                .entry(entity.name.clone())
-                .or_default()
-                .push(interned_id.clone());
+            if svelte_components::is_bare_name(&entity.entity_type) {
+                symbol_table
+                    .entry(entity.name.clone())
+                    .or_default()
+                    .push(interned_id.clone());
+            }
             entity_map.insert(
                 interned_id.clone(),
                 EntityInfo {
@@ -4554,6 +4567,31 @@ impl EntityGraph {
         let mut combined: Vec<ResolvedEdge> = scope_edges;
         combined.extend(export_edges);
         combined.extend(resolved_refs);
+        // Svelte component edges are all recomputed: a file added or removed can change
+        // what a tag in an unchanged file renders.
+        let mut kept_svelte_edges: HashSet<(EntityId, EntityId)> = HashSet::default();
+        kept_edges.retain(|edge| {
+            let owned = entity_map
+                .get(edge.from_entity.as_str())
+                .is_some_and(|from| svelte_components::owns_edges_from(&from.entity_type));
+            if owned {
+                kept_svelte_edges.insert((
+                    EntityId::from(edge.from_entity.as_str()),
+                    EntityId::from(edge.to_entity.as_str()),
+                ));
+            }
+            !owned
+        });
+        let svelte_edges = build_svelte_component_edges(&all_entities);
+        let resolved_svelte_edges: HashSet<(EntityId, EntityId)> = svelte_edges
+            .iter()
+            .map(|(from, to, _)| (from.clone(), to.clone()))
+            .collect();
+        let changed_svelte_sources: Vec<String> = kept_svelte_edges
+            .symmetric_difference(&resolved_svelte_edges)
+            .map(|(from, _)| from.to_string())
+            .collect();
+        combined.extend(svelte_edges);
         // Call edges of `calls`-owned files are whole-program facts: recompute
         // them all (stale files from their trees, the rest re-read) and let
         // them replace the kept cached ones, exactly as a full build would.
@@ -4614,6 +4652,7 @@ impl EntityGraph {
         let mut recomputed_edge_source_ids: Vec<String> = needs_resolution
             .iter()
             .map(|id| (*id).to_string())
+            .chain(changed_svelte_sources)
             .collect();
         recomputed_edge_source_ids.sort_unstable();
         recomputed_edge_source_ids.dedup();
@@ -5021,10 +5060,12 @@ impl EntityGraph {
                 .then_with(|| left.id.cmp(&right.id))
         });
         for entity in entities {
-            symbol_table
-                .entry(entity.name.clone())
-                .or_default()
-                .push(entity.id.clone());
+            if svelte_components::is_bare_name(&entity.entity_type) {
+                symbol_table
+                    .entry(entity.name.clone())
+                    .or_default()
+                    .push(entity.id.clone());
+            }
         }
         symbol_table
     }
@@ -5231,6 +5272,13 @@ fn build_export_alias_edges(
                 RefType::Imports,
             ))
         })
+        .collect()
+}
+
+fn build_svelte_component_edges(all_entities: &[SemanticEntity]) -> Vec<ResolvedEdge> {
+    svelte_components::component_edges(all_entities)
+        .into_iter()
+        .map(|(from, to)| (EntityId::from(from), EntityId::from(to), RefType::Calls))
         .collect()
 }
 
@@ -6549,10 +6597,12 @@ fn maintain_entity_lookups_incremental(
             touched_entity_ids.insert(entity.id.clone());
             wildcard_guard_delta ^=
                 scope_resolve::wildcard_guard_contribution(&entity.name, &entity.file_path);
-            symbol_table
-                .entry(entity.name.clone())
-                .or_default()
-                .push(interned_id.clone());
+            if svelte_components::is_bare_name(&entity.entity_type) {
+                symbol_table
+                    .entry(entity.name.clone())
+                    .or_default()
+                    .push(interned_id.clone());
+            }
             touched_names.insert(entity.name.clone());
 
             entity_map.insert(

@@ -14,6 +14,7 @@ pub mod plugin;
 pub mod plugins;
 pub mod registry;
 pub(crate) mod resolve_profile;
+pub(crate) mod svelte_components;
 pub mod test_detect;
 pub use import_resolution::{
     js_ts_has_default_re_export_from_content, js_ts_import_source_files_from_content,

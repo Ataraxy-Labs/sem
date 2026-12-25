@@ -79,6 +79,7 @@ use crate::parser::plugins::code::languages::{
     ParamNameField, ScopeResolveConfig,
 };
 use crate::parser::plugins::code::{is_pathological_large_file, parse_tree};
+use crate::parser::svelte_components;
 
 type EntityScopeMap = HashMap<EntityId, usize>;
 type ResolvedReference = (EntityId, RefType, &'static str);
@@ -2246,10 +2247,12 @@ fn resolve_with_scopes_full_inner(
         let mut entity_ranges: EntityRanges = HashMap::default();
 
         for entity in all_entities {
-            symbol_table
-                .entry(entity.name.clone())
-                .or_default()
-                .push((&entity.id).into());
+            if svelte_components::is_bare_name(&entity.entity_type) {
+                symbol_table
+                    .entry(entity.name.clone())
+                    .or_default()
+                    .push((&entity.id).into());
+            }
 
             if let Some(ref pid) = entity.parent_id {
                 owner_members

@@ -4,6 +4,10 @@ All notable changes to sem are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `sem find Button --callers` and `sem impact Button` see where a Svelte component is used. A `.svelte` file is now an entity named after it, and each `<Button />` whose import leads to that file, by a relative path or an alias such as `$lib`, is a use of it. Impact carries on through the component that holds the tag. Diffs are unchanged. Not followed yet: components re-exported by a JS/TS file, used in JS/TS code, or named through a variable; `--callers` still lists what it finds of these as possible callers.
+
 ### Fixed
 
 - `sem update` works when `/tmp` is on a different filesystem from the installed binary (tmpfs is common on Linux). It failed with `Invalid cross-device link (os error 18)`; the new binary is now copied next to the installed one before the swap. Thanks @kevmoo for the report (#549).
