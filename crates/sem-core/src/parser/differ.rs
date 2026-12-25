@@ -21,6 +21,7 @@ use crate::model::entity::{disambiguate_colliding_entity_ids, SemanticEntity};
 use crate::model::identity::match_entities;
 use crate::parser::plugin::SemanticParserPlugin;
 use crate::parser::registry::ParserRegistry;
+use crate::parser::svelte_components::COMPONENT_FILE_TYPE;
 use std::collections::{HashMap, HashSet};
 
 mod phase_timing;
@@ -103,7 +104,7 @@ pub fn compute_semantic_diff(
                 let detection_path = resolved.as_deref().unwrap_or(&file.file_path);
                 let plugin = registry.get_plugin_with_content(detection_path, content_hint)?;
 
-                let before_entities = if let Some(ref content) = file.before_content {
+                let mut before_entities = if let Some(ref content) = file.before_content {
                     let before_path = file.old_file_path.as_deref().unwrap_or(&file.file_path);
                     let before_resolved = registry.resolve_file_path(before_path);
                     let before_detection = before_resolved.as_deref().unwrap_or(before_path);
@@ -119,7 +120,7 @@ pub fn compute_semantic_diff(
                     Vec::new()
                 };
 
-                let after_entities = if let Some(ref content) = file.after_content {
+                let mut after_entities = if let Some(ref content) = file.after_content {
                     phase_timing::timed(&PHASE_ACC.extraction_ns, || {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let mut entities = plugin.extract_entities(content, detection_path);
@@ -131,6 +132,11 @@ pub fn compute_semantic_diff(
                 } else {
                     Vec::new()
                 };
+
+                // The file is already named, and its script and markup say
+                // what changed in it.
+                before_entities.retain(|e| e.entity_type != COMPONENT_FILE_TYPE);
+                after_entities.retain(|e| e.entity_type != COMPONENT_FILE_TYPE);
 
                 let before_count = before_entities.len();
                 let after_count = after_entities.len();

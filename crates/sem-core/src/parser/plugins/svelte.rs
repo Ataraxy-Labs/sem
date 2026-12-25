@@ -7,6 +7,9 @@ use tree_sitter::{Node as TsNode, Parser};
 
 use crate::model::entity::{build_entity_id, SemanticEntity};
 use crate::parser::plugin::SemanticParserPlugin;
+use crate::parser::svelte_components::{
+    COMPONENT_FILE_TYPE, COMPONENT_USE_TYPE, INSTANCE_SCRIPT_TYPE, MODULE_SCRIPT_TYPE,
+};
 use crate::utils::hash::{content_hash, structural_hash};
 
 use super::code::CodeParserPlugin;
@@ -61,7 +64,9 @@ impl SemanticParserPlugin for SvelteParserPlugin {
         };
 
         let root = tree.root_node();
-        SvelteLowerer::new(content, file_path).lower_document(root)
+        let mut entities = SvelteLowerer::new(content, file_path).lower_document(root);
+        entities.extend(component_file_entity(content, file_path));
+        entities
     }
 }
 
@@ -125,6 +130,7 @@ enum SvelteFileKind {
 
 #[derive(Clone, Copy)]
 enum SvelteEntityKind {
+    ComponentFile,
     ModuleFile,
     InstanceScript,
     ModuleScript,
@@ -160,9 +166,10 @@ impl fmt::Display for SvelteEntityKind {
 impl SvelteEntityKind {
     fn as_str(self) -> &'static str {
         match self {
+            Self::ComponentFile => COMPONENT_FILE_TYPE,
             Self::ModuleFile => "svelte_module",
-            Self::InstanceScript => "svelte_instance_script",
-            Self::ModuleScript => "svelte_module_script",
+            Self::InstanceScript => INSTANCE_SCRIPT_TYPE,
+            Self::ModuleScript => MODULE_SCRIPT_TYPE,
             Self::Style => "svelte_style",
             Self::Fragment => "svelte_fragment",
             Self::Element => "svelte_element",
@@ -171,7 +178,7 @@ impl SvelteEntityKind {
             Self::EachBlock => "svelte_each_block",
             Self::KeyBlock => "svelte_key_block",
             Self::AwaitBlock => "svelte_await_block",
-            Self::Component => "svelte_component",
+            Self::Component => COMPONENT_USE_TYPE,
             Self::SlotElement => "svelte_slot_element",
             Self::HeadElement => "svelte_head",
             Self::BodyElement => "svelte_body",
@@ -189,6 +196,7 @@ impl SvelteEntityKind {
 
     fn metadata_kind(self) -> &'static str {
         match self {
+            Self::ComponentFile => "component_file",
             Self::ModuleFile => "module",
             Self::InstanceScript => "instance_script",
             Self::ModuleScript => "module_script",
@@ -728,6 +736,31 @@ impl<'a> SvelteLowerer<'a> {
             _ => TopLevelNodeKind::Other,
         }
     }
+}
+
+/// The component a `.svelte` file defines, named as other files import it:
+/// `Button` for `Button.svelte`. The markup and script stay top-level beside
+/// it rather than under it, so their ids don't depend on the file's name.
+fn component_file_entity(content: &str, file_path: &str) -> Option<SemanticEntity> {
+    let name = Path::new(file_path).file_stem()?.to_str()?;
+    let kind = SvelteEntityKind::ComponentFile;
+    let entity_type = kind.as_str().to_string();
+    Some(SemanticEntity {
+        id: build_entity_id(file_path, &entity_type, name, None),
+        file_path: file_path.to_string(),
+        entity_type,
+        name: name.to_string(),
+        parent_id: None,
+        content_hash: content_hash(content),
+        structural_hash: None,
+        kappa: None,
+        content: content.to_string(),
+        start_line: 1,
+        end_line: last_line_number(content),
+        start_byte: None,
+        end_byte: None,
+        metadata: Some(base_metadata(kind)),
+    })
 }
 
 fn extract_svelte_module_entities(
@@ -1892,11 +1925,8 @@ function increment() {
         let code = "";
         let plugin = SvelteParserPlugin;
         let entities = plugin.extract_entities(code, "Empty.svelte");
-        assert!(
-            entities.is_empty(),
-            "empty component should produce no entities: {:?}",
-            entities.iter().map(|e| &e.name).collect::<Vec<_>>()
-        );
+        let names: Vec<&str> = entities.iter().map(|entity| entity.name.as_str()).collect();
+        assert_eq!(names, ["Empty"], "only the component itself");
     }
 
     #[test]

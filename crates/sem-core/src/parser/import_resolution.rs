@@ -922,7 +922,7 @@ fn module_candidates(module_path: &str, extensions: &[&str]) -> Vec<String> {
     candidates
 }
 
-fn normalize_repo_path(path: PathBuf) -> Option<String> {
+pub(crate) fn normalize_repo_path(path: PathBuf) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
