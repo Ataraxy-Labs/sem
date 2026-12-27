@@ -104,7 +104,7 @@ lang-bsl = ["dep:tree-sitter-bsl"]
 lang-jq = ["dep:tree-sitter-jq"]
 
 [dependencies]
-git2 = { version = "0.20", optional = true, default-features = false }
+git2 = { version = "0.22", optional = true, default-features = false }
 tree-sitter = "0.26"
 tree-sitter-typescript = { version = "0.23", optional = true }
 tree-sitter-javascript = { version = "0.23", optional = true }
