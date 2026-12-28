@@ -625,6 +625,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
+name = "fcg-tree-sitter-blood"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661873901a1b7e1c511d613d6a524cc2c09baa11be62d2388768a2bbc70c8c6a"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2343,6 +2353,7 @@ version = "0.30.1"
 dependencies = [
  "ciborium",
  "criterion",
+ "fcg-tree-sitter-blood",
  "git2",
  "ignore",
  "memmap2",

@@ -589,6 +589,142 @@ use crate::parser::registry::detect_ext_from_content;
 mod tests {
     use super::*;
 
+    #[cfg(feature = "lang-blood")]
+    #[test]
+    fn blood_entities_preserve_qualified_names() {
+        let source = r#"
+namespace sample
+pub struct Reply { id:u32 }
+enum State { Ready, Done }
+const MAX:u32=10
+type Count = u32
+trait Readable { fn read() -> u32 }
+impl Readable for Reply { fn read() -> u32 { 1 } }
+impl Readable for State { fn read() -> u32 { 2 } }
+service Store { fn fetch() -> u32 }
+bundle Stores = { Store }
+layer Local: Store { fn fetch() -> u32 { 3 } }
+fn render() {}
+pub fn Reply.piece() {}
+priv fn Reply.text() {}
+fn Prompt.text() {}
+test "reply stays literal" {}
+"#;
+        let entities = CodeParserPlugin.extract_entities(source, "sample.blood");
+        for (owner, method) in [
+            ("Readable", "read"),
+            ("Readable for Reply", "read"),
+            ("Readable for State", "read"),
+            ("Store", "fetch"),
+            ("Local", "fetch"),
+        ] {
+            let parent = entities.iter().find(|e| e.name == owner).unwrap();
+            let members: Vec<_> = entities
+                .iter()
+                .filter(|e| e.parent_id.as_deref() == Some(parent.id.as_str()))
+                .collect();
+            assert_eq!(members.len(), 1, "{owner}");
+            assert_eq!(members[0].entity_type, "method");
+            assert_eq!(members[0].name, method);
+            assert_eq!(members[0].id, format!("{}::{method}", parent.id));
+        }
+        for (kind, name) in [
+            ("struct", "Reply"),
+            ("enum", "State"),
+            ("constant", "MAX"),
+            ("type", "Count"),
+            ("trait", "Readable"),
+            ("impl", "Readable for Reply"),
+            ("impl", "Readable for State"),
+            ("service", "Store"),
+            ("bundle", "Stores"),
+            ("layer", "Local"),
+            ("function", "render"),
+            ("method", "Reply.piece"),
+            ("method", "Reply.text"),
+            ("method", "Prompt.text"),
+            ("test", "reply stays literal"),
+        ] {
+            assert!(
+                entities
+                    .iter()
+                    .any(|e| e.name == name && e.entity_type == kind),
+                "missing {kind} {name}: {:?}",
+                entities
+                    .iter()
+                    .map(|e| (&e.name, &e.entity_type))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[cfg(feature = "lang-blood")]
+    #[test]
+    fn blood_formatting_preserves_entity_ids() {
+        let ids = |source| {
+            CodeParserPlugin
+                .extract_entities(source, "reply.blood")
+                .into_iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        };
+        let original = ids("fn Reply.piece() {}\nimpl api.Read for Vec<Reply> { fn read() {} }");
+        assert_eq!(original.len(), 3);
+        assert_eq!(
+            original,
+            ids("fn Reply . piece() {}\nimpl api . Read   for  Vec< Reply > { fn read() {} }")
+        );
+        assert_ne!(ids(r#"test "a  b" {}"#), ids(r#"test "a b" {}"#));
+    }
+
+    #[cfg(feature = "lang-blood")]
+    #[test]
+    fn blood_diff_distinguishes_rename_from_body_edit() {
+        use crate::git::types::{FileChange, FileStatus};
+        use crate::model::change::ChangeType;
+        use crate::parser::{differ::compute_semantic_diff, plugins::create_default_registry};
+
+        let file = FileChange {
+            file_path: "reply.blood".into(),
+            status: FileStatus::Modified,
+            old_file_path: None,
+            before_content: Some(
+                "fn Reply.piece() -> u32 { 1 }\nfn Reply.text() -> u32 { 2 }".into(),
+            ),
+            after_content: Some(
+                "fn Answer.token() -> u32 { 1 }\nfn Reply.text() -> u32 { 3 }".into(),
+            ),
+        };
+        let diff = compute_semantic_diff(&[file], &create_default_registry(), None, None);
+        assert_eq!(diff.changes.len(), 2, "{:?}", diff.changes);
+        assert!(
+            diff.changes
+                .iter()
+                .any(|c| c.change_type == ChangeType::Renamed
+                    && c.old_entity_name.as_deref() == Some("Reply.piece")
+                    && c.entity_name == "Answer.token"),
+            "{:?}",
+            diff.changes
+        );
+        assert!(diff
+            .changes
+            .iter()
+            .any(|c| c.change_type == ChangeType::Modified && c.entity_name == "Reply.text"));
+    }
+
+    #[cfg(feature = "lang-blood")]
+    #[test]
+    fn blood_rename_excludes_the_entire_path_from_structural_hash() {
+        let hash = |source| {
+            let entities = CodeParserPlugin.extract_entities(source, "reply.blood");
+            assert_eq!(entities.len(), 1);
+            entities[0].structural_hash.clone().unwrap()
+        };
+        let original = hash("fn Reply.piece() -> u32 { 1 }");
+        assert_eq!(original, hash("fn Answer.token() -> u32 { 1 }"));
+        assert_ne!(original, hash("fn Reply.piece() -> u32 { 1 + 2 }"));
+    }
+
     #[test]
     fn test_java_entity_extraction() {
         let code = r#"
