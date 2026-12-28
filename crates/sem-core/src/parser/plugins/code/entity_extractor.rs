@@ -995,6 +995,23 @@ fn visit_node(
                     } else {
                         node
                     };
+                    // Blood's member lists are hidden grammar rules, so members
+                    // belong directly to the declaration, without a body node.
+                    if config.id == "blood" && blood_has_members(node_type) {
+                        let mut cursor = node.walk();
+                        let members: Vec<_> = node
+                            .named_children(&mut cursor)
+                            .filter(|child| config.entity_node_types.contains(&child.kind()))
+                            .collect();
+                        for member in members.into_iter().rev() {
+                            worklist.push((
+                                member,
+                                Some(entity_id.clone()),
+                                next_suppression.clone(),
+                            ));
+                        }
+                        continue;
+                    }
                     let mut cursor = body_owner.walk();
                     for child in body_owner.named_children(&mut cursor) {
                         if config.container_node_types.contains(&child.kind()) {
@@ -1794,10 +1811,57 @@ fn fold_declaration_keyword_into_kappa(declaration_node: Node, kappa: String) ->
     }
 }
 
+fn blood_has_members(kind: &str) -> bool {
+    matches!(
+        kind,
+        "trait_item" | "impl_item" | "service_item" | "layer_item"
+    )
+}
+
+fn blood_name_range(node: Node) -> Option<(usize, usize)> {
+    if node.kind() == "impl_item" {
+        return Some((
+            node.child_by_field_name("trait")?.start_byte(),
+            node.child_by_field_name("type")?.end_byte(),
+        ));
+    }
+    name_fields_byte_range(node)
+}
+
+// Keep type punctuation and word boundaries, ignoring trivia inside paths
+// and generic arguments. An impl's identity includes both sides of "for".
+fn blood_type_name(node: Node, source: &[u8]) -> String {
+    let mut name = String::new();
+    let mut cursor = node.walk();
+    loop {
+        let part = cursor.node();
+        if !part.is_extra() {
+            if part.kind() != "string" && cursor.goto_first_child() {
+                continue;
+            }
+            let text = node_text(part, source);
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            if name.ends_with(word) && text.starts_with(word) {
+                name.push(' ');
+            }
+            name.push_str(text);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return name;
+            }
+        }
+    }
+}
+
 /// Find the byte range of the name node, mirroring extract_name() logic.
 /// Returns (start_byte, end_byte) of the name token to exclude from hashing.
 fn find_name_byte_range(node: Node, _source: &[u8]) -> Option<(usize, usize)> {
     let node_type = node.kind();
+
+    if node.language().name() == Some("blood") {
+        return blood_name_range(node);
+    }
 
     if node_type == "operator_declaration" {
         let mut cursor = node.walk();
@@ -2058,6 +2122,27 @@ fn find_declarator_name_range(mut node: Node) -> Option<(usize, usize)> {
 
 fn extract_name(node: Node, source: &[u8]) -> Option<String> {
     let node_type = node.kind();
+
+    if node.language().name() == Some("blood") {
+        if node_type == "impl_item" {
+            let field = |key| {
+                node.child_by_field_name(key)
+                    .map(|n| blood_type_name(n, source))
+            };
+            return Some(format!("{} for {}", field("trait")?, field("type")?));
+        }
+        if node_type == "test_item" {
+            let name = node_text(node.child_by_field_name("name")?, source);
+            return Some(name.strip_prefix('"')?.strip_suffix('"')?.to_owned());
+        }
+        let mut cursor = node.walk();
+        let parts: Vec<_> = node
+            .children_by_field_name("name", &mut cursor)
+            .filter(|part| part.is_named() && !part.is_extra())
+            .map(|part| node_text(part, source))
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join("."));
+    }
 
     // C#: `operator +` and `explicit operator decimal` have no name field;
     // name them by the operator or target type, as C# tooling does.
@@ -3218,6 +3303,22 @@ fn map_class_member_type(node: Node) -> &'static str {
 
 fn map_entity_type(node: Node, config: &LanguageConfig) -> &'static str {
     match node.kind() {
+        "fn_item" if config.id == "blood" => {
+            if node.parent().is_some_and(|p| blood_has_members(p.kind()))
+                || node
+                    .children_by_field_name("name", &mut node.walk())
+                    .nth(1)
+                    .is_some()
+            {
+                "method"
+            } else {
+                "function"
+            }
+        }
+        "test_item" if config.id == "blood" => "test",
+        "service_item" if config.id == "blood" => "service",
+        "bundle_item" if config.id == "blood" => "bundle",
+        "layer_item" if config.id == "blood" => "layer",
         "decorated_definition" => map_decorated_type(node),
         "class_member" => map_class_member_type(node),
         "method_definition" => map_js_ts_accessor_method_type(node, config)
@@ -3509,15 +3610,14 @@ const DART_CONSTRUCTOR_SIG_KINDS: &[&str] = &[
 ];
 
 fn extract_dart_constructor_full_name(sig: Node, source: &[u8]) -> Option<String> {
-    let (start, end) = dart_constructor_name_byte_range(sig)?;
+    let (start, end) = name_fields_byte_range(sig)?;
     std::str::from_utf8(&source[start..end])
         .ok()
         .map(|s| s.to_string())
 }
 
-/// Byte range spanning all "name" field children of a Dart constructor signature,
-/// covering the full `Calculator.withDefault` span including the dot.
-fn dart_constructor_name_byte_range(sig: Node) -> Option<(usize, usize)> {
+/// Span all "name" fields, including dots in Dart constructors and Blood paths.
+fn name_fields_byte_range(sig: Node) -> Option<(usize, usize)> {
     let mut cursor = sig.walk();
     let mut start = None;
     let mut end = None;
@@ -3615,7 +3715,7 @@ fn extract_dart_class_member_name(node: Node, source: &[u8]) -> Option<String> {
 fn find_dart_class_member_name_range(node: Node, source: &[u8]) -> Option<(usize, usize)> {
     walk_dart_class_member(node, source, |found, _src| {
         if DART_CONSTRUCTOR_SIG_KINDS.contains(&found.kind()) {
-            return dart_constructor_name_byte_range(found);
+            return name_fields_byte_range(found);
         }
         if found.kind() == "operator_signature" {
             return found

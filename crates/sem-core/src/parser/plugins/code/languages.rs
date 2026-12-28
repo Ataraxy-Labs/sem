@@ -241,6 +241,11 @@ fn get_go() -> Option<Language> {
     Some(tree_sitter_go::LANGUAGE.into())
 }
 
+#[cfg(feature = "lang-blood")]
+fn get_blood() -> Option<Language> {
+    Some(tree_sitter_blood::LANGUAGE.into())
+}
+
 #[cfg(feature = "lang-rust")]
 fn get_rust() -> Option<Language> {
     Some(tree_sitter_rust::LANGUAGE.into())
@@ -674,6 +679,31 @@ static GO_CONFIG: LanguageConfig = LanguageConfig {
     suppressed_nested_entities: &[],
     scope_boundary_types: &[],
     get_language: get_go,
+    scope_resolve: None,
+};
+
+#[cfg(feature = "lang-blood")]
+static BLOOD_CONFIG: LanguageConfig = LanguageConfig {
+    id: "blood",
+    extensions: &[".blood"],
+    entity_node_types: &[
+        "fn_item",
+        "struct_item",
+        "enum_item",
+        "trait_item",
+        "impl_item",
+        "const_item",
+        "type_item",
+        "test_item",
+        "service_item",
+        "bundle_item",
+        "layer_item",
+    ],
+    container_node_types: &["block"],
+    call_entity_identifiers: &[],
+    suppressed_nested_entities: &[],
+    scope_boundary_types: &[],
+    get_language: get_blood,
     scope_resolve: None,
 };
 
@@ -2385,6 +2415,8 @@ macro_rules! all_configs {
             &STARLARK_CONFIG,
             #[cfg(feature = "lang-go")]
             &GO_CONFIG,
+            #[cfg(feature = "lang-blood")]
+            &BLOOD_CONFIG,
             #[cfg(feature = "lang-rust")]
             &RUST_CONFIG,
             #[cfg(feature = "lang-java")]

@@ -533,6 +533,7 @@ If your team runs code review through sem cloud, `sem cloud review listen <diff-
 | Starlark (Bazel, Buck2) | `BUILD` `BUCK` `WORKSPACE` `PACKAGE` `.bzl` `.bazel` `.bxl` `.star` | build targets, functions |
 | Go | `.go` | functions, methods, types, vars, consts |
 | Rust | `.rs` | functions, structs, enums, impls, traits, mods, consts |
+| Blood | `.blood` | functions, qualified methods, structs, enums, traits, impls, types, constants, tests, services, layers, bundles |
 | Java | `.java` | classes, methods, interfaces, enums, fields, constructors |
 | C | `.c` `.h` | functions, structs, enums, unions, typedefs |
 | C++ | `.cpp` `.cc` `.cxx` `.hpp` `.hh` `.hxx` | functions, classes, structs, enums, namespaces, templates |
