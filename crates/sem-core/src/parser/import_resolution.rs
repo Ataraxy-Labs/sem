@@ -11,6 +11,15 @@ use regex::Regex;
 pub(crate) const JS_TS_EXTENSIONS: &[&str] =
     &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
+/// The TypeScript files a specifier ending in each JS extension can name: ESM
+/// TypeScript writes the emitted name, so `./x.js` is the source `./x.ts`.
+pub(crate) const JS_EXTENSION_TS_SOURCES: &[(&str, &[&str])] = &[
+    (".js", &[".ts", ".tsx", ".d.ts"]),
+    (".jsx", &[".tsx"]),
+    (".mjs", &[".mts"]),
+    (".cjs", &[".cts"]),
+];
+
 pub(crate) fn is_js_ts_file(file_path: &str) -> bool {
     JS_TS_EXTENSIONS
         .iter()
@@ -841,7 +850,8 @@ pub(crate) fn import_source_matches_file(
 }
 
 /// The bounded set of repo-relative paths a relative import specifier could
-/// resolve to (module path + each known extension, then `/index` variants),
+/// resolve to (module path + each known extension, then `/index` variants; a
+/// path that already has an extension: itself, then its TypeScript sources),
 /// in resolution-priority order — or `None` for a bare/package specifier,
 /// which has no bounded candidate set (resolved, if at all, by a whole-corpus
 /// stem scan; see [`find_import_file`]'s fallback branch).
@@ -908,6 +918,11 @@ fn module_candidates(module_path: &str, extensions: &[&str]) -> Vec<String> {
 
     if let Some(_ext) = known_ext {
         candidates.push(module_path.to_string());
+        for (js_extension, ts_extensions) in JS_EXTENSION_TS_SOURCES {
+            if let Some(stem) = module_path.strip_suffix(js_extension) {
+                candidates.extend(ts_extensions.iter().map(|ext| format!("{stem}{ext}")));
+            }
+        }
     } else {
         for ext in extensions {
             candidates.push(format!("{module_path}{ext}"));
@@ -1017,6 +1032,48 @@ mod tests {
         );
 
         assert_eq!(target, None);
+    }
+
+    #[test]
+    fn js_specifier_resolves_to_the_typescript_source() {
+        for (specifier, source_file) in [
+            ("./util.js", "src/util.ts"),
+            ("./util.js", "src/util.tsx"),
+            ("./util.js", "src/util.d.ts"),
+            ("./util.jsx", "src/util.tsx"),
+            ("./util.mjs", "src/util.mts"),
+            ("./util.cjs", "src/util.cts"),
+        ] {
+            assert_eq!(
+                find_import_file(&[source_file], specifier, "src/main.ts", JS_TS_EXTENSIONS),
+                Some(source_file),
+                "{specifier}"
+            );
+        }
+        for (specifier, other_file) in [
+            ("./util.js", "src/util.mts"),
+            ("./util.mjs", "src/util.ts"),
+            ("./util.js", "src/util/index.ts"),
+        ] {
+            assert_eq!(
+                find_import_file(&[other_file], specifier, "src/main.ts", JS_TS_EXTENSIONS),
+                None,
+                "{specifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_specifier_prefers_an_existing_js_file() {
+        assert_eq!(
+            find_import_file(
+                &["src/util.ts", "src/util.js"],
+                "./util.js",
+                "src/main.ts",
+                JS_TS_EXTENSIONS
+            ),
+            Some("src/util.js")
+        );
     }
 
     #[test]

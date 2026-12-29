@@ -10849,6 +10849,49 @@ export function caller() { return helper(); }
     }
 
     #[test]
+    fn test_js_specifier_resolves_to_ts_source_among_same_named_functions() {
+        let (dir, registry) = create_test_repo();
+        let root = dir.path();
+
+        let sources = [
+            ("src/cli.ts", "export function helper() { return 1; }\n"),
+            ("src/web/deps.ts", "export function helper() { return 2; }\n"),
+            ("src/web/barrel.ts", "export * from './deps.js';\n"),
+            (
+                "src/routes/named.ts",
+                "import { helper } from '../web/deps.js';\nexport function named() { return helper(); }\n",
+            ),
+            (
+                "src/routes/namespace.ts",
+                "import * as deps from '../web/deps.js';\nexport function namespaced() { return deps.helper(); }\n",
+            ),
+            (
+                "src/routes/barrel.ts",
+                "import { helper } from '../web/barrel.js';\nexport function viaBarrel() { return helper(); }\n",
+            ),
+        ];
+        for (path, content) in sources {
+            write_file(root, path, content);
+        }
+        let files: Vec<String> = sources.iter().map(|(path, _)| path.to_string()).collect();
+        let (graph, _) = EntityGraph::build(root, &files, &registry);
+
+        for caller in [
+            "src/routes/named.ts::function::named",
+            "src/routes/namespace.ts::function::namespaced",
+            "src/routes/barrel.ts::function::viaBarrel",
+        ] {
+            let helpers: Vec<&str> = graph
+                .get_dependencies(caller)
+                .iter()
+                .filter(|dep| dep.name == "helper")
+                .map(|dep| dep.file_path.as_str())
+                .collect();
+            assert_eq!(helpers, ["src/web/deps.ts"], "{caller}");
+        }
+    }
+
+    #[test]
     fn test_js_ts_relative_import_with_extension_prefers_exact_file() {
         let (dir, registry) = create_test_repo();
         let root = dir.path();
