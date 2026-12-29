@@ -373,9 +373,12 @@ impl SemServer {
             .to_string())
     }
 
-    fn resolve_file_path(repo_root: &Path, file_path: &str) -> (String, PathBuf) {
+    /// Issue #554: a path that ends up outside the repository, through `..`, an absolute path elsewhere or a symlink
+    /// that leads out, is refused. The path returned is the one that was checked, with `..` and symlinks resolved, so
+    /// the file a tool then opens is the file that passed the check.
+    fn resolve_file_path(repo_root: &Path, file_path: &str) -> Result<(String, PathBuf), String> {
         let p = Path::new(file_path);
-        if p.is_absolute() {
+        let (relative, requested) = if p.is_absolute() {
             let relative_path = p
                 .strip_prefix(repo_root)
                 .ok()
@@ -387,9 +390,14 @@ impl SemServer {
                 .unwrap_or_else(|| file_path.replace('\\', "/"));
             (relative, p.to_path_buf())
         } else {
-            let abs_path = repo_root.join(file_path);
-            let relative_path = normalize_relative_path(p);
-            (path_to_slash(&relative_path), abs_path)
+            (path_to_slash(&normalize_relative_path(p)), repo_root.join(file_path))
+        };
+        match contained_path(repo_root, &requested) {
+            Some(abs) => Ok((relative, abs)),
+            None => Err(format!(
+                "'{file_path}' is outside the repository at {}; use a path inside it",
+                repo_root.display()
+            )),
         }
     }
 
@@ -1363,7 +1371,7 @@ impl SemServer {
     /// both renderings of the entity-body text search: one hit per matching
     /// line as `(file, line, entity name, entity type, line text)`, the
     /// smallest-span (innermost) enclosing entity winning a contested line.
-    fn collect_text_hits<'a>(
+    pub fn collect_text_hits<'a>(
         all_entities: &'a [SemanticEntity],
         needle: &str,
         scope: Option<&str>,
@@ -1539,7 +1547,10 @@ impl SemServer {
         // entities, not line numbers in anonymous files.
         if let Some(needle) = params.text() {
             let (_, all_entities) = self.live_graph(&ctx.repo_root).await;
-            let scope = params.path().map(|p| Self::resolve_file_path(&ctx.repo_root, p).0);
+            let scope = match params.path().map(|p| Self::resolve_file_path(&ctx.repo_root, p)).transpose() {
+                Ok(scope) => scope.map(|(rel, _)| rel),
+                Err(e) => return Ok(tool_error(e)),
+            };
             let scope = scope.as_deref();
             if params.format() == "json" {
                 let hits = Self::collect_text_hits(&all_entities, needle, scope);
@@ -1635,7 +1646,10 @@ impl SemServer {
             return Ok(CallToolResult::success(vec![Content::text(out)]));
         }
 
-        let (rel_path, abs_path) = Self::resolve_file_path(&ctx.repo_root, path);
+        let (rel_path, abs_path) = match Self::resolve_file_path(&ctx.repo_root, path) {
+            Ok(found) => found,
+            Err(e) => return Ok(tool_error(e)),
+        };
         let (entities, include_file) = if abs_path.is_file() {
             if !params.no_default_excludes() && is_default_excluded(&rel_path) {
                 return Ok(tool_error(format!(
@@ -1846,7 +1860,10 @@ impl SemServer {
         };
 
         let pathspecs: Vec<String> = if let Some(ref fp) = params.file_path {
-            let (rel, abs_path) = Self::resolve_file_path(&ctx.repo_root, fp);
+            let (rel, abs_path) = match Self::resolve_file_path(&ctx.repo_root, fp) {
+                Ok(found) => found,
+                Err(e) => return Ok(tool_error(e)),
+            };
             if let Some(err) = pathspec_error(&ctx.git, &scope, &rel, fp, &abs_path) {
                 return Ok(tool_error(err));
             }
@@ -1903,7 +1920,10 @@ impl SemServer {
             Ok(ctx) => ctx,
             Err(err) => return Ok(tool_error(err)),
         };
-        let (rel_path, abs_path) = Self::resolve_file_path(&ctx.repo_root, &params.file_path);
+        let (rel_path, abs_path) = match Self::resolve_file_path(&ctx.repo_root, &params.file_path) {
+            Ok(found) => found,
+            Err(e) => return Ok(tool_error(e)),
+        };
         let content = match Self::read_file_at(&abs_path, &rel_path) {
             Ok(content) => content,
             Err(err) => return Ok(tool_error(err)),
@@ -2001,7 +2021,10 @@ impl SemServer {
         // built, as context mode does.
         let explicit_rel = match params.file_path.as_deref() {
             Some(fp) => {
-                let (rel_path, abs_path) = Self::resolve_file_path(&ctx.repo_root, fp);
+                let (rel_path, abs_path) = match Self::resolve_file_path(&ctx.repo_root, fp) {
+                    Ok(found) => found,
+                    Err(e) => return Ok(tool_error(e)),
+                };
                 if let Some(err) = file_path_error(fp, &abs_path) {
                     return Ok(tool_error(err));
                 }
@@ -2246,10 +2269,10 @@ impl SemServer {
         let Some(entity_name) = params.entity_name else {
             let limit = params.limit.unwrap_or(50);
             let (rel_file, analytics) = {
-                let rel_file = params.file_path.as_ref().map(|fp| {
-                    let (rel, _) = Self::resolve_file_path(&ctx.repo_root, fp);
-                    rel
-                });
+                let rel_file = match params.file_path.as_ref().map(|fp| Self::resolve_file_path(&ctx.repo_root, fp)).transpose() {
+                    Ok(found) => found.map(|(rel, _)| rel),
+                    Err(e) => return Ok(tool_error(e)),
+                };
                 // Semantic commit index first (each commit diffed once, ever);
                 // live walk only when the cache is unusable.
                 let analytics = crate::cache::history_analytics_from_store(
@@ -2283,8 +2306,10 @@ impl SemServer {
         // Resolve file path: use provided or auto-detect
         let file_path = match params.file_path {
             Some(ref fp) => {
-                let (rel, _) = Self::resolve_file_path(&ctx.repo_root, fp);
-                rel
+                match Self::resolve_file_path(&ctx.repo_root, fp) {
+                    Ok((rel, _)) => rel,
+                    Err(e) => return Ok(tool_error(e)),
+                }
             }
             None => {
                 let files = match Self::find_supported_files(&ctx.repo_root, &self.registry) {
@@ -2415,6 +2440,9 @@ impl SemServer {
         // agent waited on — let the speed be felt, not claimed.
         let start = Instant::now();
 
+        if let Some(msg) = params.entities().and_then(|e| crate::tools::batch_over(e.len(), "entities")) {
+            return Ok(tool_error(msg));
+        }
         if let Some(entities) = params.entities() {
             // Batch form: one block per entity, resolution failures reported
             // inline per entity (a miss on one never hides the others). The
@@ -2480,7 +2508,10 @@ impl SemServer {
         let mut directory_scope = None;
         let explicit_rel: Option<String> = match params.file_path.as_deref() {
             Some(fp) => {
-                let (rel_path, abs_path) = Self::resolve_file_path(&ctx.repo_root, fp);
+                let (rel_path, abs_path) = match Self::resolve_file_path(&ctx.repo_root, fp) {
+                    Ok(found) => found,
+                    Err(e) => return Ok(tool_error(e)),
+                };
                 if abs_path.is_dir() {
                     directory_scope = Some(rel_path);
                     None
@@ -2497,7 +2528,7 @@ impl SemServer {
             None => None,
         };
         let no_default_excludes = params.no_default_excludes.unwrap_or(false);
-        let budget = params.token_budget.unwrap_or(8000);
+        let budget = params.token_budget.unwrap_or(8000).min(crate::tools::MAX_TOKEN_BUDGET);
         let hops = params.hops.unwrap_or(0);
 
         // File-hinted queries stay local (same gate as the CLI, #409): the
@@ -2710,6 +2741,9 @@ impl SemServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let query = params.query.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(str::to_string);
         let queries = params.queries().map(<[String]>::to_vec);
+        if let Some(msg) = queries.as_ref().and_then(|q| crate::tools::batch_over(q.len(), "queries")) {
+            return Ok(tool_error(msg));
+        }
         // `files` or `lines` with no entity named can only mean "read these"
         let reading = query.is_none() && queries.is_none() && (params.files.as_ref().is_some_and(|f| !f.is_empty()) || params.lines.is_some());
         let mode = if reading { Some("context") } else { params.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) };
@@ -2777,7 +2811,10 @@ impl SemServer {
                 };
                 let mut args = vec!["refs".to_string(), q];
                 if let Some(f) = params.file() {
-                    args.extend(["--file".to_string(), Self::resolve_file_path(&ctx.repo_root, f).0]);
+                    match Self::resolve_file_path(&ctx.repo_root, f) {
+                        Ok((rel, _)) => args.extend(["--file".to_string(), rel]),
+                        Err(e) => return Ok(tool_error(e)),
+                    }
                 }
                 if params.format() == "json" {
                     args.push("--json".to_string());
@@ -2896,27 +2933,55 @@ impl SemServer {
             Ok(r) => r,
             Err(e) => return tool_error(e),
         };
+        // Issue #553: a path named twice is read once, at most MAX_FILES distinct files per call, read on at most
+        // READ_THREADS threads (never one thread per path), and a file past MAX_FILE_BYTES is refused with its size.
+        let mut seen = std::collections::HashSet::new();
+        let paths: Vec<String> = paths.into_iter().filter(|p| seen.insert(p.clone())).collect();
+        if paths.len() > crate::tools::MAX_FILES {
+            return tool_error(format!(
+                "{} files in one read; at most {} (split the read)",
+                paths.len(),
+                crate::tools::MAX_FILES
+            ));
+        }
         let root = ctx.repo_root.clone();
         let read: Vec<(String, Result<String, String>)> = tokio::task::spawn_blocking(move || {
+            let read_one = |p: &String| -> (String, Result<String, String>) {
+                let (rel, abs) = match Self::resolve_file_path(&root, p) {
+                    Ok(found) => found,
+                    Err(e) => return (p.clone(), Err(e)),
+                };
+                let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+                let text = if size > crate::tools::MAX_FILE_BYTES {
+                    Err(format!(
+                        "{size} bytes, over the {} MiB a read returns",
+                        crate::tools::MAX_FILE_BYTES / (1024 * 1024)
+                    ))
+                } else {
+                    match std::fs::read(&abs) {
+                        Ok(b) if b.contains(&0) => Err(format!("binary file, {} bytes", b.len())),
+                        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+                        Err(e) if abs.is_dir() => Err(format!("a directory ({e}); list it with `in` and no mode")),
+                        Err(e) => Err(e.to_string()),
+                    }
+                };
+                (rel, text)
+            };
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<(String, Result<String, String>)>>> =
+                paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            let workers = crate::tools::READ_THREADS.min(paths.len()).max(1);
             std::thread::scope(|scope| {
-                let jobs: Vec<_> = paths
-                    .iter()
-                    .map(|p| {
-                        let root = &root;
-                        scope.spawn(move || {
-                            let (rel, abs) = Self::resolve_file_path(root, p);
-                            let text = match std::fs::read(&abs) {
-                                Ok(b) if b.contains(&0) => Err(format!("binary file, {} bytes", b.len())),
-                                Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
-                                Err(e) if abs.is_dir() => Err(format!("a directory ({e}); list it with `in` and no mode")),
-                                Err(e) => Err(e.to_string()),
-                            };
-                            (rel, text)
-                        })
-                    })
-                    .collect();
-                jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-            })
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(p) = paths.get(i) else { break };
+                        *slots[i].lock().unwrap() = Some(read_one(p));
+                    });
+                }
+            });
+            // in the order the paths were named
+            slots.into_iter().filter_map(|s| s.into_inner().ok().flatten()).collect()
         })
         .await
         .unwrap_or_default();
@@ -2971,7 +3036,10 @@ impl SemServer {
         };
         let (graph, _) = self.live_graph(&ctx.repo_root).await;
         // repo-relative, so an absolute or "./" path scopes like the graph's own
-        let file_filter = params.file().map(|f| Self::resolve_file_path(&ctx.repo_root, f).0);
+        let file_filter = match params.file().map(|f| Self::resolve_file_path(&ctx.repo_root, f)).transpose() {
+            Ok(filter) => filter.map(|(rel, _)| rel),
+            Err(e) => return Ok(tool_error(e)),
+        };
         let file_filter = file_filter.as_deref();
 
         // One query's matches, sorted for determinism. Shared by the single
@@ -3094,7 +3162,10 @@ impl SemServer {
         // dispatcher grouping are the same here as in `sem callers`.
         let mut args = vec!["callers".to_string(), query.to_string()];
         if let Some(f) = params.file() {
-            args.extend(["--file".to_string(), Self::resolve_file_path(&ctx.repo_root, f).0]);
+            match Self::resolve_file_path(&ctx.repo_root, f) {
+                Ok((rel, _)) => args.extend(["--file".to_string(), rel]),
+                Err(e) => return Ok(tool_error(e)),
+            }
         }
         if let Some(n) = params.limit {
             args.extend(["--limit".to_string(), n.to_string()]);
@@ -3234,7 +3305,13 @@ impl SemServer {
         // glob walks its literal leading directories that way; with none
         // ("**/*.ts") it is the default repo walk.
         let scope = params.in_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let scope = scope.map(|s| if s.contains(['*', '?']) { s.trim_start_matches("./").to_string() } else { Self::resolve_file_path(&ctx.repo_root, s).0 });
+        let scope = match scope
+            .map(|s| if s.contains(['*', '?']) { Ok(s.trim_start_matches("./").to_string()) } else { Self::resolve_file_path(&ctx.repo_root, s).map(|(rel, _)| rel) })
+            .transpose()
+        {
+            Ok(scope) => scope,
+            Err(e) => return Ok(tool_error(e)),
+        };
         let glob = scope.as_deref().is_some_and(|s| s.contains(['*', '?']));
         let walk_root = match scope.as_deref() {
             Some(s) if glob => s.split('/').take_while(|c| !c.contains(['*', '?'])).collect::<Vec<_>>().join("/"),
@@ -3275,6 +3352,9 @@ impl SemServer {
                 .collect::<Vec<_>>()
         };
 
+        if let Some(msg) = params.patterns().and_then(|p| crate::tools::batch_over(p.len(), "patterns")) {
+            return Ok(tool_error(msg));
+        }
         if let Some(patterns) = params.patterns() {
             // Batch form: each pattern scanned and reported separately (never
             // merged); an invalid pattern is reported inline for its own
@@ -3342,7 +3422,7 @@ impl SemServer {
             }
             let all: Vec<sem_core::index::grep::GrepHit> = per_pattern.iter().filter_map(|(_, o)| o.as_ref().ok()).flat_map(|h| h.iter().take(limit)).cloned().collect();
             if params.bodies.unwrap_or(all.len() <= AUTO_BODIES) && !all.is_empty() {
-                out.push_str(&self.enclosing_bodies(&ctx.repo_root, &all, params.token_budget.unwrap_or(if params.bodies.is_some() { 4000 } else { 1500 })));
+                out.push_str(&self.enclosing_bodies(&ctx.repo_root, &all, params.token_budget.unwrap_or(if params.bodies.is_some() { 4000 } else { 1500 }).min(crate::tools::MAX_TOKEN_BUDGET)));
             }
             return Ok(CallToolResult::success(vec![Content::text(out)]));
         }
@@ -3385,7 +3465,7 @@ impl SemServer {
         // a handful of hits: show the code around them too, since the next
         // turn would read it anyway
         if params.bodies.unwrap_or(hits.len() <= AUTO_BODIES) && !hits.is_empty() {
-            out.push_str(&self.enclosing_bodies(&ctx.repo_root, &hits, params.token_budget.unwrap_or(if params.bodies.is_some() { 4000 } else { 1500 })));
+            out.push_str(&self.enclosing_bodies(&ctx.repo_root, &hits, params.token_budget.unwrap_or(if params.bodies.is_some() { 4000 } else { 1500 }).min(crate::tools::MAX_TOKEN_BUDGET)));
         }
         Ok(CallToolResult::success(vec![Content::text(out)]))
     }
@@ -3498,7 +3578,7 @@ impl SemServer {
 async fn join_review_impl(
     Parameters(params): Parameters<JoinReviewParams>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let client = match resolve_agent_review_client() {
+    let client = match resolve_agent_review_client(&params.diff_id) {
         Ok(c) => c,
         Err(result) => return Ok(result),
     };
@@ -3541,7 +3621,7 @@ async fn join_review_impl(
 async fn wait_for_branch_impl(
     Parameters(params): Parameters<WaitForBranchParams>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let client = match resolve_agent_review_client() {
+    let client = match resolve_agent_review_client(&params.diff_id) {
         Ok(c) => c,
         Err(result) => return Ok(result),
     };
@@ -3589,7 +3669,7 @@ async fn wait_for_branch_impl(
 async fn reply_to_branch_impl(
     Parameters(params): Parameters<ReplyToBranchParams>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let client = match resolve_agent_review_client() {
+    let client = match resolve_agent_review_client(&params.diff_id) {
         Ok(c) => c,
         Err(result) => return Ok(result),
     };
@@ -3631,7 +3711,7 @@ async fn reply_to_branch_impl(
 async fn list_open_branches_impl(
     Parameters(params): Parameters<ListOpenBranchesParams>,
 ) -> Result<CallToolResult, rmcp::ErrorData> {
-    let client = match resolve_agent_review_client() {
+    let client = match resolve_agent_review_client(&params.diff_id) {
         Ok(c) => c,
         Err(result) => return Ok(result),
     };
@@ -4542,11 +4622,50 @@ mod tests {
     fn resolve_file_path_normalizes_missing_relative_paths_lexically() {
         let root = temp_git_repo("missing-relative-normalize");
 
-        let (rel_path, abs_path) = SemServer::resolve_file_path(&root, "./missing.py");
+        let (rel_path, abs_path) = SemServer::resolve_file_path(&root, "./missing.py").unwrap();
 
         assert_eq!(rel_path, "missing.py");
-        assert_eq!(abs_path, root.join("./missing.py"));
+        assert_eq!(abs_path, root.canonicalize().unwrap().join("missing.py"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_file_path_refuses_paths_outside_the_repository() {
+        // Issue #554: `..`, an absolute path elsewhere and a symlink leading out are refused; inside paths still work.
+        let root = temp_git_repo("outside-repo");
+        std::fs::write(root.join("app.py"), "x = 1\n").unwrap();
+        let outside = root.parent().unwrap().join(format!("{}-secret", root.file_name().unwrap().to_string_lossy()));
+        std::fs::write(&outside, "secret\n").unwrap();
+        let climb = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        for path in [climb.as_str(), "src/../../x", outside.to_str().unwrap(), "../../../../../../../../etc/hostname"] {
+            assert!(SemServer::resolve_file_path(&root, path).is_err(), "{path} should be refused");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.parent().unwrap(), root.join("escape")).unwrap();
+            assert!(SemServer::resolve_file_path(&root, "escape/x").is_err());
+        }
+        for path in ["app.py", "./app.py", "src/../app.py", "missing.py", root.join("app.py").to_str().unwrap()] {
+            let (rel, _) = SemServer::resolve_file_path(&root, path).unwrap();
+            assert!(rel == "app.py" || rel == "missing.py", "{path} gave {rel}");
+        }
+        let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn review_tools_only_run_for_their_own_review_session() {
+        // Issue #552: no review session, another diff, or a path-like id is refused before any request is made.
+        assert!(review_session_allows(None, "abc123").is_err());
+        assert!(review_session_allows(Some(""), "abc123").is_err());
+        assert!(review_session_allows(Some("abc123"), "other").is_err());
+        assert!(review_session_allows(Some("abc123"), "../../v1/repos").is_err());
+        assert!(review_session_allows(Some("../../v1/repos"), "../../v1/repos").is_err());
+        assert!(review_session_allows(Some("abc123"), "abc123").is_ok());
+        for bad in ["../../v1/repos", "a/b", "a?b", "a#b", "", "a b", "%2e%2e"] {
+            assert!(!agent_review::valid_diff_id(bad), "{bad:?} should be refused");
+        }
+        assert!(agent_review::valid_diff_id("Ab9_-z"));
     }
 
     #[test]
@@ -4559,7 +4678,7 @@ mod tests {
     fn resolve_file_path_returns_forward_slashes() {
         let root = temp_git_repo("forward-slash-relative");
 
-        let (rel_path, _) = SemServer::resolve_file_path(&root, "src/inner/file.py");
+        let (rel_path, _) = SemServer::resolve_file_path(&root, "src/inner/file.py").unwrap();
 
         assert_eq!(rel_path, "src/inner/file.py");
         assert!(!rel_path.contains('\\'));
@@ -5225,6 +5344,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+
+    /// Issue #553: one call is bounded. A path repeated in one read is read once, a read past MAX_FILES distinct
+    /// files is refused, and a batch past MAX_BATCH is refused by sem_find, sem_context and sem_grep, each naming
+    /// the bound.
+    #[tokio::test]
+    async fn one_call_is_bounded_issue_553() {
+        let root = temp_git_repo("bounds-553");
+        std::fs::write(root.join("big.txt"), "line\n".repeat(1000)).unwrap();
+        let server = server_for_repo(&root).await;
+        let find = |args: serde_json::Value| server.sem_find(Parameters(serde_json::from_value(args).unwrap()));
+
+        let repeated = vec!["big.txt"; 500];
+        let once = text_of(find(serde_json::json!({"mode": "context", "files": repeated})).await.unwrap());
+        assert_eq!(once.matches("── big.txt").count(), 1, "a path repeated 500 times is read once:\n{once}");
+
+        let many: Vec<String> = (0..=crate::tools::MAX_FILES).map(|i| format!("f{i}.txt")).collect();
+        let refused = text_of(find(serde_json::json!({"mode": "context", "files": many})).await.unwrap());
+        assert!(refused.contains("101 files in one read; at most 100"), "{refused}");
+
+        let names: Vec<String> = (0..=crate::tools::MAX_BATCH).map(|i| format!("q{i}")).collect();
+        let q = text_of(find(serde_json::json!({"queries": names})).await.unwrap());
+        assert!(q.contains("51 queries in one call; at most 50"), "{q}");
+        let e = text_of(server.sem_context(Parameters(serde_json::from_value(serde_json::json!({"entities": names})).unwrap())).await.unwrap());
+        assert!(e.contains("51 entities in one call; at most 50"), "{e}");
+        let p = text_of(server.sem_grep(Parameters(serde_json::from_value(serde_json::json!({"patterns": names})).unwrap())).await.unwrap());
+        assert!(p.contains("51 patterns in one call; at most 50"), "{p}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn sem_impact_resolves_the_entity_repo_wide_without_file_path() {
         let root = temp_git_repo("impact-repo-wide");
@@ -5367,9 +5515,27 @@ fn tool_error(msg: impl Into<String>) -> CallToolResult {
 /// resolution failure is reported as a normal (non-error) tool result
 /// carrying the message — matching what every one of those call sites did
 /// inline before this was factored out.
-fn resolve_agent_review_client() -> Result<agent_review::AgentReviewClient, CallToolResult> {
+///
+/// Issue #552: the review tools act with the operator's sem-cloud key, so they only run in a session launched by
+/// `sem cloud review listen` (which sets `SEM_REVIEW_DIFF_ID`), and only for that session's own diff. Hiding them
+/// from `tools/list` was not enough, since any client can call a tool by name.
+fn resolve_agent_review_client(diff_id: &str) -> Result<agent_review::AgentReviewClient, CallToolResult> {
+    review_session_allows(std::env::var("SEM_REVIEW_DIFF_ID").ok().as_deref(), diff_id).map_err(tool_error)?;
     agent_review::AgentReviewClient::from_env_or_credentials()
         .map_err(|err| tool_error(err.to_string()))
+}
+
+fn review_session_allows(session: Option<&str>, diff_id: &str) -> Result<(), String> {
+    let Some(session) = session.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("review tools only run in a session started by `sem cloud review listen <diff>`".to_string());
+    };
+    if diff_id.trim() != session {
+        return Err(format!("this session reviews diff '{session}', not '{diff_id}'"));
+    }
+    if !agent_review::valid_diff_id(session) {
+        return Err(format!("'{session}' is not a diff id; ids are letters, digits, '_' and '-'"));
+    }
+    Ok(())
 }
 
 /// Run a blocking `agent_review` client call on `spawn_blocking` and map a
@@ -5446,6 +5612,24 @@ fn path_exists_at_ref(git: &GitBridge, refspec: &str, rel_path: &str) -> Option<
     git.read_file_at_ref(refspec, rel_path)
         .ok()
         .map(|content| content.is_some())
+}
+
+/// The path with `..` and symlinks resolved, if it stays inside the repository. The deepest part that exists is
+/// resolved on disk and the rest, which no longer has any `..`, is appended to it, so a missing file can still be
+/// named while a symlink can't lead out.
+fn contained_path(repo_root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = repo_root.canonicalize().ok()?;
+    let path = normalize_relative_path(path);
+    let mut base = path.as_path();
+    let mut tail = Vec::new();
+    let resolved = loop {
+        if let Ok(found) = base.canonicalize() {
+            break tail.iter().rev().fold(found, |acc: PathBuf, part| acc.join(part));
+        }
+        tail.push(base.file_name()?.to_os_string());
+        base = base.parent()?;
+    };
+    resolved.starts_with(&root).then_some(resolved)
 }
 
 fn canonical_relative_path(repo_root: &Path, abs_path: &Path) -> Option<PathBuf> {
