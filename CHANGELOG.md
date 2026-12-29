@@ -4,6 +4,10 @@ All notable changes to sem are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`sem diff --entries` diffs inside container literals.** A registry written as one literal (`FUNCTIONS = {**Parent.FUNCTIONS, "X": ...}` in a Python class, a JS/TS object literal, a Go map or struct literal, a Go slice of structs named by a `Name:` field) was one entity, so adding a key read as "class modified". With `--entries` each element is an `entry` entity keyed by its literal key, and the diff reports `added entry FUNCTIONS["TOUNIXTIMESTAMP"]`, `modified entry TRANSFORMS[exp.TimeToUnix]`, `added entry Builtins["ceil"]`; spreads are entries too (`FUNCTIONS[**parser.Parser.FUNCTIONS]`). JSON entry changes carry `entry: {container, key, keyKind}`. Python module- and class-level assignments get `variable` entities in this mode, so a changed class flag is reported by name. Without the flag nothing changes.
+
 ### Fixed
 
 - `sem update` works when `/tmp` is on a different filesystem from the installed binary (tmpfs is common on Linux). It failed with `Invalid cross-device link (os error 18)`; the new binary is now copied next to the installed one before the swap. Thanks @kevmoo for the report (#549).
