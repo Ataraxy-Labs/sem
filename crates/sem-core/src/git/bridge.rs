@@ -263,7 +263,7 @@ impl GitBridge {
         self.repo
             .find_remote("origin")
             .ok()
-            .and_then(|r| r.url().map(String::from))
+            .and_then(|r| r.url().ok().map(String::from))
     }
 
     /// Return the checked-out local branch name, or `None` for detached HEAD.
@@ -287,7 +287,7 @@ impl GitBridge {
             .head()
             .ok()
             .filter(|head| head.is_branch())
-            .and_then(|head| head.shorthand().map(String::from))
+            .and_then(|head| head.shorthand().ok().map(String::from))
     }
 
     /// Resolve a refspec to its full commit SHA, if valid.
@@ -335,7 +335,7 @@ impl GitBridge {
         self.repo
             .find_commit(oid)
             .ok()
-            .and_then(|commit| commit.summary().map(String::from))
+            .and_then(|commit| commit.summary().ok().flatten().map(String::from))
     }
 
     pub fn get_head_sha(&self) -> Result<String, GitError> {
