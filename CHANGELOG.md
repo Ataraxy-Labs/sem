@@ -10,6 +10,7 @@ All notable changes to sem are documented in this file.
 
 ### Fixed
 
+- **TypeScript imports that end in `.js` resolve to the TypeScript file.** `import { requireUser } from "../deps.js"` names `deps.ts` under ESM TypeScript, but the entity graph looked only for a file called `deps.js`. Callers were missed, or credited to another function of the same name elsewhere in the repository. `.jsx`, `.mjs` and `.cjs` map to `.tsx`, `.mts` and `.cts` the same way, and a real `.js` file still wins when both exist. Caches rebuild once after upgrading.
 - `sem update` works when `/tmp` is on a different filesystem from the installed binary (tmpfs is common on Linux). It failed with `Invalid cross-device link (os error 18)`; the new binary is now copied next to the installed one before the swap. Thanks @kevmoo for the report (#549).
 - `sem find --text` and `sem entities --text` honor `--in`, `--only`, `--except` and `--json`. They used to search the whole repository and always print text. With `--json` they now print `{text, total, hits: [{file, entity, type, line, text}]}`. Thanks @kevmoo for the report (#548).
 

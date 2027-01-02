@@ -8,7 +8,7 @@ pub mod graph;
 pub mod header;
 #[cfg(feature = "git")]
 pub mod hotspot;
-mod import_resolution;
+pub(crate) mod import_resolution;
 pub mod mem_profile;
 pub mod plugin;
 pub mod plugins;

@@ -219,7 +219,9 @@ macro_rules! maybe_par_iter {
 /// exactly the case this doc's rule exists for.
 /// 6 -> 7: members of decorated Python classes (`@deco class A:`) are now
 /// extracted; unchanged files must re-extract to gain them.
-pub const FACTS_SCHEMA_VERSION: u32 = 7;
+/// 7 -> 8: `./x.js` imports resolve to `./x.ts`; persisted edges and query
+/// indexes for unchanged files are stale.
+pub const FACTS_SCHEMA_VERSION: u32 = 8;
 
 const MAGIC: &[u8; 8] = b"SEMFACT1";
 

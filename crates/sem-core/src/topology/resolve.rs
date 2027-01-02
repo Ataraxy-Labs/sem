@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use super::workspace::{bare_package_name_len, Workspace};
+use crate::parser::import_resolution::JS_EXTENSION_TS_SOURCES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Target {
@@ -165,9 +166,9 @@ impl<'a> Resolver<'a> {
             return Target::File(base.to_string());
         }
         // `./x.js` names the TypeScript source `./x.ts` under ESM + TS conventions
-        for (js, tss) in [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".jsx", &[".tsx"][..]), (".mjs", &[".mts"][..]), (".cjs", &[".cts"][..])] {
+        for (js, tss) in JS_EXTENSION_TS_SOURCES {
             if let Some(stem) = base.strip_suffix(js) {
-                for ts in tss {
+                for ts in *tss {
                     let c = format!("{stem}{ts}");
                     if self.files.contains(&c) {
                         return Target::File(c);
