@@ -135,7 +135,133 @@ fn build_with_spinner<T>(
     result
 }
 
+#[derive(Debug)]
+enum ImpactMissError {
+    InvalidBudget,
+    Deadline,
+    LockTimeout,
+    Lock(std::io::Error),
+}
+
+impl ImpactMissError {
+    fn exit(self, timings: &mut Timings) -> ! {
+        let (phase, code, message) = match self {
+            Self::InvalidBudget => (
+                "impact_miss_invalid_budget",
+                64,
+                "set SEM_IMPACT_BUDGET_MS to a positive integer when opting into cold build coordination".to_owned(),
+            ),
+            Self::Deadline => (
+                "impact_miss_budget_exhausted",
+                124,
+                "query budget exhausted during graph acquisition".to_owned(),
+            ),
+            Self::LockTimeout => (
+                "impact_miss_lock_timeout",
+                124,
+                "query budget exhausted while waiting for the graph build lock".to_owned(),
+            ),
+            Self::Lock(error) => (
+                "impact_miss_lock_unavailable",
+                74,
+                format!("cannot coordinate graph acquisition: {error}"),
+            ),
+        };
+        timings.mark(phase);
+        timings.finish();
+        eprintln!("sem impact: {message}");
+        std::process::exit(code);
+    }
+}
+
+#[cfg(unix)]
+fn impact_deadline(start: std::time::Instant) -> Result<std::time::Instant, ImpactMissError> {
+    let ms = std::env::var("SEM_IMPACT_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .ok_or(ImpactMissError::InvalidBudget)?;
+    start
+        .checked_add(std::time::Duration::from_millis(ms))
+        .ok_or(ImpactMissError::InvalidBudget)
+}
+
+fn ensure_impact_budget(deadline: Option<std::time::Instant>, timings: &mut Timings) {
+    if deadline.is_some_and(|value| std::time::Instant::now() >= value) {
+        ImpactMissError::Deadline.exit(timings);
+    }
+}
+
+/// Existing validated index hits have already returned before this is called.
+#[cfg(unix)]
+fn lock_impact_miss(
+    root: &Path,
+    deadline: std::time::Instant,
+    timings: &mut Timings,
+) -> Result<std::fs::File, ImpactMissError> {
+    use std::fs::{self, OpenOptions, TryLockError};
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    let dir = sem_core::persist::disk_cache::cache_dir_for_repo(root).ok_or_else(|| {
+        ImpactMissError::Lock(io::Error::other("no external cache directory"))
+    })?;
+    fs::create_dir_all(&dir).map_err(ImpactMissError::Lock)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("impact-miss.lock"))
+        .map_err(ImpactMissError::Lock)?;
+    let mut contended = false;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(if contended {
+                ImpactMissError::LockTimeout
+            } else {
+                ImpactMissError::Deadline
+            });
+        }
+        match lock.try_lock() {
+            Ok(()) => {
+                timings.mark("impact_miss_lock");
+                return Ok(lock);
+            }
+            Err(TryLockError::WouldBlock) => {
+                if !contended {
+                    contended = true;
+                    if timings.is_enabled() {
+                        use std::io::Write;
+                        let _ = std::io::stderr().write_all(
+                            b"{\"event\":\"impact_miss_lock_waiting\"}\n",
+                        );
+                    }
+                    timings.mark("impact_miss_lock_waiting");
+                }
+                std::thread::sleep(
+                    Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(TryLockError::Error(error)) => return Err(ImpactMissError::Lock(error)),
+        }
+    }
+}
+
+fn release_impact_miss(lock: Option<std::fs::File>, timings: &Timings) {
+    if let Some(lock) = lock {
+        drop(lock);
+        if timings.is_enabled() {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(
+                b"{\"event\":\"impact_miss_lock_released\"}\n",
+            );
+        }
+    }
+}
+
 pub fn impact_command(opts: ImpactOptions) {
+    let started = std::time::Instant::now();
     // Built before the fast paths, not after, so an index-served answer is
     // observable under `SEM_TIMINGS` as its own phase rather than as an empty
     // report. The integration suite distinguishes tiers by exactly this.
@@ -167,11 +293,10 @@ pub fn impact_command(opts: ImpactOptions) {
     // need `impact_entities`' multi-hop BFS rather than one CSR row. See
     // `try_index_impact_transitive` for the ordering-parity argument and
     // derivation.
-    if try_index_impact_transitive(&opts, &mut timings) {
+    if try_index_impact_transitive(&opts, &mut timings, |_| {}) {
         return;
     }
 
-    let started = std::time::Instant::now();
     let root = match GitBridge::open(Path::new(&opts.cwd)) {
         Ok(git) => git.repo_root().to_path_buf(),
         Err(_) => Path::new(&opts.cwd).to_path_buf(),
@@ -196,6 +321,39 @@ pub fn impact_command(opts: ImpactOptions) {
         return;
     }
 
+    // Keep cloud and other modes unchanged; this trial coordinates only the
+    // default local, cache-enabled transitive query used by Forge.
+    #[cfg(unix)]
+    let (miss_lock, deadline) = if !opts.no_cache
+        && matches!(opts.mode, ImpactMode::All)
+        && matches!(source_scope, CacheSourceScope::Default)
+        && std::env::var_os("SEM_NO_INDEX").is_none()
+        && std::env::var_os("SEM_IMPACT_COALESCE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let cutoff = impact_deadline(started).unwrap_or_else(|error| error.exit(&mut timings));
+        let deadline = Some(cutoff);
+        ensure_impact_budget(deadline, &mut timings);
+        let mut lock = Some(
+            lock_impact_miss(root, cutoff, &mut timings)
+                .unwrap_or_else(|error| error.exit(&mut timings)),
+        );
+        ensure_impact_budget(deadline, &mut timings);
+        // A lock is permission to revalidate, not evidence of publication.
+        if try_index_impact_transitive(&opts, &mut timings, |timings| {
+            release_impact_miss(lock.take(), timings);
+            ensure_impact_budget(deadline, timings);
+        }) {
+            return;
+        }
+        ensure_impact_budget(deadline, &mut timings);
+        (lock, deadline)
+    } else {
+        (None, None)
+    };
+
+    #[cfg(not(unix))]
+    let (miss_lock, deadline) = (None, None);
+
     let file_paths = super::graph::find_supported_files_with_options(
         root,
         &registry,
@@ -203,6 +361,7 @@ pub fn impact_command(opts: ImpactOptions) {
         opts.no_default_excludes,
     );
     timings.mark("file_discovery");
+    ensure_impact_budget(deadline, &mut timings);
 
     match opts.mode {
         ImpactMode::Deps => {
@@ -316,6 +475,10 @@ pub fn impact_command(opts: ImpactOptions) {
                         }
                     },
                 );
+                // Graph construction and cache publication have completed.
+                // Entity traversal and stdout must not keep other readers waiting.
+                release_impact_miss(miss_lock, &timings);
+                ensure_impact_budget(deadline, &mut timings);
                 match graph_data {
                     super::graph::GraphWithTestData::Full(graph, all_entities) => {
                         let entity = find_entity(
@@ -385,6 +548,8 @@ pub fn impact_command(opts: ImpactOptions) {
                     },
                     |(g, _)| g.entities.len(),
                 );
+                release_impact_miss(miss_lock, &timings);
+                ensure_impact_budget(deadline, &mut timings);
                 let entity = find_entity(
                     &graph,
                     opts.entity_name.as_deref(),
@@ -740,7 +905,11 @@ fn try_index_impact_dependents(opts: &ImpactOptions, timings: &mut Timings) -> b
 /// `try_cached_impact_query` already performs, which is what routes such a
 /// query to the legacy path's lexical (`word_hit`) fallback. `All` has no
 /// such rule and prints an empty test list, again matching the SQL path.
-fn try_index_impact_transitive(opts: &ImpactOptions, timings: &mut Timings) -> bool {
+fn try_index_impact_transitive(
+    opts: &ImpactOptions,
+    timings: &mut Timings,
+    after_fresh_all: impl FnOnce(&mut Timings),
+) -> bool {
     if opts.no_cache || !matches!(opts.mode, ImpactMode::All | ImpactMode::Tests) {
         return false;
     }
@@ -786,6 +955,12 @@ fn try_index_impact_transitive(opts: &ImpactOptions, timings: &mut Timings) -> b
 
     if !super::query::corpus_is_fresh(&idx, &root, &opts.cwd) {
         return false;
+    }
+
+    // An All answer can now use its own validated index snapshot. Release
+    // a contended miss lock before computing the traversal or writing output.
+    if matches!(opts.mode, ImpactMode::All) {
+        after_fresh_all(timings);
     }
 
     let entity = idx.entity(at).to_entity_info();
