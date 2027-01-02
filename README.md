@@ -743,7 +743,7 @@ Want to add a new language? See [CONTRIBUTING.md](CONTRIBUTING.md) for a step-by
 
 ## Star History
 
-[![Star History Chart](assets/star-history.png)](https://star-history.com/#Ataraxy-Labs/sem&Date)
+<a href="https://star-history.com/#Ataraxy-Labs/sem&Date"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=ataraxy-labs%2Fsem&type=Date&theme=dark"><img src="https://api.star-history.com/svg?repos=ataraxy-labs%2Fsem&type=Date" alt="Star History Chart" width="600"></picture></a>
 
 ## License
 
